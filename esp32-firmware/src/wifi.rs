@@ -4,7 +4,7 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
 pub fn connect<'d>(
-    modem: Modem,
+    modem: Modem<'d>,
     sysloop: EspSystemEventLoop,
     nvs: EspDefaultNvsPartition,
     ssid: &str,
@@ -13,8 +13,12 @@ pub fn connect<'d>(
     let mut wifi = BlockingWifi::wrap(EspWifi::new(modem, sysloop.clone(), Some(nvs))?, sysloop)?;
 
     wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-        ssid: ssid.try_into().expect("ssid too long"),
-        password: password.try_into().expect("password too long"),
+        ssid: ssid
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Wi-Fi SSID too long"))?,
+        password: password
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Wi-Fi password too long"))?,
         auth_method: AuthMethod::WPA2Personal,
         ..Default::default()
     }))?;

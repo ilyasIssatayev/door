@@ -1,82 +1,282 @@
 mod backend;
+mod config;
+mod console;
+mod dashboard;
+mod display;
 mod gsm;
+mod modem_uart;
+mod render;
+mod telemetry;
 mod wifi;
+mod worker;
 
-use esp_idf_svc::hal::gpio::AnyIOPin;
-use esp_idf_svc::hal::prelude::Peripherals;
-use esp_idf_svc::hal::uart::{config::Config as UartConfig, UartDriver};
+use config::{Config, Mode};
+use esp_idf_svc::hal::{
+    gpio::AnyIOPin,
+    peripherals::Peripherals,
+    uart::{config::Config as UartConfig, UartDriver},
+};
 use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 use esp_idf_svc::{eventloop::EspSystemEventLoop, nvs::EspDefaultNvsPartition};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-// Provided as env vars at build time; never commit real values.
-const WIFI_SSID: &str = env!("WIFI_SSID");
-const WIFI_PASS: &str = env!("WIFI_PASS");
-const BACKEND_URL: &str = env!("BACKEND_URL");
-const DEVICE_TOKEN: &str = env!("DEVICE_TOKEN");
-const INTERCOM_NUMBER: &str = env!("INTERCOM_NUMBER");
-
-/// Keys the intercom expects from the callee to release the door.
+type Modem = gsm::Modem<UartDriver<'static>>;
 const OPEN_DTMF: &str = "1*";
 
-fn main() -> anyhow::Result<()> {
+fn main() {
     esp_idf_svc::sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
-
-    let peripherals = Peripherals::take()?;
-    let sysloop = EspSystemEventLoop::take()?;
-    let nvs = EspDefaultNvsPartition::take()?;
-
-    let mut wifi = wifi::connect(peripherals.modem, sysloop, nvs, WIFI_SSID, WIFI_PASS)?;
-
-    let uart = UartDriver::new(
-        peripherals.uart1,
-        peripherals.pins.gpio17, // TX -> SIM7600 RX
-        peripherals.pins.gpio16, // RX <- SIM7600 TX
-        Option::<AnyIOPin>::None,
-        Option::<AnyIOPin>::None,
-        &UartConfig::new().baudrate(115_200.into()),
-    )?;
-    let mut modem = gsm::Modem::new(uart)?;
-    let backend = backend::Backend::new(BACKEND_URL, DEVICE_TOKEN);
-
-    log::info!("ready, waiting for intercom calls");
+    telemetry::initialize().expect("initialize logger");
+    log::info!("Door firmware started");
+    if let Err(e) = run() {
+        telemetry::status("Startup error");
+        log::error!("Startup failed: {e:#}");
+    }
+    // Keep the error and logs visible rather than exiting into a reset loop.
     loop {
-        if let Err(e) = handle_next_call(&mut modem, &backend, &mut wifi) {
-            log::error!("call handling failed: {e:#}");
-            let _ = modem.hang_up();
-        }
-        modem.discard_pending();
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
-fn handle_next_call(
-    modem: &mut gsm::Modem,
+fn run() -> anyhow::Result<()> {
+    log::info!("Initializing peripherals");
+    let peripherals = Peripherals::take()?;
+    match display::Display::start(
+        peripherals.i2c0,
+        peripherals.pins.gpio21,
+        peripherals.pins.gpio22,
+    ) {
+        Ok(()) => log::info!("OLED task started"),
+        Err(e) => log::warn!("OLED unavailable: {e:#}; use USB logs"),
+    }
+    let config = Config::load()?;
+    log::info!("A7670E {:?} mode", config.mode);
+    log::info!("UART 115200 TX17 RX16");
+    let commands = console::start()?;
+    console::help();
+
+    let uart_config = UartConfig {
+        rx_fifo_size: 4096,
+        ..UartConfig::new().baudrate(115_200.into())
+    };
+    let uart = UartDriver::new(
+        peripherals.uart1,
+        peripherals.pins.gpio17, // ESP TX2 -> modem R
+        peripherals.pins.gpio16, // ESP RX2 <- modem T
+        Option::<AnyIOPin<'static>>::None,
+        Option::<AnyIOPin<'static>>::None,
+        &uart_config,
+    )?;
+    let mut modem = gsm::Modem::new(uart);
+    let mut wifi = if config.mode == Mode::Door {
+        telemetry::status("Connecting Wi-Fi");
+        log::info!("Connecting Wi-Fi");
+        Some(wifi::connect(
+            peripherals.modem,
+            EspSystemEventLoop::take()?,
+            EspDefaultNvsPartition::take()?,
+            config.ssid,
+            config.password,
+        )?)
+    } else {
+        None
+    };
+    // HTTPS certificate validation needs a real clock, not the boot-time epoch.
+    let _sntp = if wifi.is_some() {
+        log::info!("Starting clock sync");
+        Some(esp_idf_svc::sntp::EspSntp::new_default()?)
+    } else {
+        None
+    };
+    let backend = backend::Backend::new(config.backend_url, config.device_token);
+    let mut initialized = false;
+    let mut ringing_since = None;
+    let mut active = false;
+    let mut last_status = Instant::now();
+
+    loop {
+        if !initialized {
+            telemetry::status("Starting modem");
+            log::info!("Waiting for modem");
+            if let Err(e) = modem.initialize() {
+                telemetry::status("Check modem wiring");
+                log::error!("{e:#}");
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+            initialized = true;
+            last_status = Instant::now();
+            ringing_since = None;
+            active = false;
+            listening(config.mode, &modem.network_status);
+        }
+
+        if let Ok(command) = commands.try_recv() {
+            let result = match command {
+                console::Command::Help => {
+                    console::help();
+                    Ok(())
+                }
+                console::Command::Status => modem.diagnostics().map(|()| {
+                    if !active && ringing_since.is_none() {
+                        listening(config.mode, &modem.network_status);
+                    }
+                }),
+                console::Command::Retry => {
+                    initialized = false;
+                    Ok(())
+                }
+                console::Command::Hangup => modem.hang_up().map(|()| {
+                    active = false;
+                    ringing_since = None;
+                    listening(config.mode, &modem.network_status);
+                }),
+                console::Command::Answer if config.mode == Mode::Diagnostic => {
+                    modem.calls().and_then(|calls| {
+                        if calls.iter().any(|c| c.incoming && c.voice && c.state == 4) {
+                            telemetry::status("Answering test call");
+                            modem.answer().map(|()| {
+                                active = true;
+                                ringing_since = None;
+                                telemetry::status("Test call connected");
+                                log::info!("Connected; hangup to end");
+                            })
+                        } else {
+                            log::warn!("No incoming voice call");
+                            Ok(())
+                        }
+                    })
+                }
+                console::Command::Answer => {
+                    log::warn!("Manual answer disabled in door mode");
+                    Ok(())
+                }
+            };
+            if let Err(e) = result {
+                telemetry::status("Command error");
+                log::error!("Console: {e:#}");
+                let _ = modem.hang_up();
+                initialized = false;
+            }
+        }
+
+        let event = match modem.poll(Duration::from_millis(100)) {
+            Ok(event) => event,
+            Err(e) => {
+                log::error!("UART: {e:#}");
+                initialized = false;
+                continue;
+            }
+        };
+        match event {
+            Some(gsm::Event::Ring) if !active => {
+                if ringing_since.is_none() {
+                    ringing_since = Some(Instant::now());
+                    log::info!("Incoming call");
+                }
+                telemetry::status("Incoming call");
+            }
+            Some(gsm::Event::Caller(caller)) if !active => {
+                log::info!("From {caller}");
+                if config.mode == Mode::Door {
+                    if let Err(e) = handle_door_call(
+                        &mut modem,
+                        &backend,
+                        wifi.as_mut().unwrap(),
+                        &config,
+                        &caller,
+                    ) {
+                        telemetry::status("Call error");
+                        log::error!("Call failed: {e:#}");
+                        if modem.hang_up().is_err() {
+                            initialized = false;
+                        }
+                    }
+                    ringing_since = None;
+                    listening(config.mode, &modem.network_status);
+                } else {
+                    ringing_since.get_or_insert_with(Instant::now);
+                    telemetry::status("Ringing: test call");
+                    log::info!("answer / hangup");
+                }
+            }
+            Some(gsm::Event::Ended) => {
+                active = false;
+                ringing_since = None;
+                listening(config.mode, &modem.network_status);
+                log::info!("Call ended");
+            }
+            Some(gsm::Event::Restarted) => {
+                log::warn!("Modem restarted; reinitializing");
+                initialized = false;
+            }
+            _ => {}
+        }
+        if ringing_since.is_some_and(|since| since.elapsed() >= Duration::from_secs(20)) {
+            log::warn!("Unanswered/no-ID call: declining");
+            if modem.hang_up().is_err() {
+                initialized = false;
+            }
+            ringing_since = None;
+            listening(config.mode, &modem.network_status);
+        }
+        if !active && ringing_since.is_none() && last_status.elapsed() >= Duration::from_secs(30) {
+            telemetry::status("Checking SIM/network");
+            if let Err(e) = modem.diagnostics() {
+                log::error!("{e:#}");
+                initialized = false;
+            }
+            last_status = Instant::now();
+            listening(config.mode, &modem.network_status);
+        }
+    }
+}
+
+fn listening(mode: Mode, network_status: &str) {
+    let prefix = if mode == Mode::Diagnostic {
+        "DIAG"
+    } else {
+        "DOOR"
+    };
+    telemetry::status(&format!("{prefix} {network_status}"));
+}
+
+fn handle_door_call(
+    modem: &mut Modem,
     backend: &backend::Backend,
     wifi: &mut BlockingWifi<EspWifi<'static>>,
+    config: &Config,
+    caller: &str,
 ) -> anyhow::Result<()> {
-    let caller = modem.wait_for_call()?;
-
-    if !gsm::same_number(&caller, INTERCOM_NUMBER) {
-        log::warn!("declining call from a non-intercom number");
+    if !gsm::same_number(caller, config.intercom_number) {
+        log::warn!("Unknown caller: declining");
+        return modem.hang_up();
+    }
+    let Some(expected) = modem.incoming_call(caller)? else {
+        return Ok(());
+    };
+    let epoch = modem.ended_epoch;
+    telemetry::status("Waiting for app");
+    log::info!("Intercom: checking arm");
+    wifi::ensure_connected(wifi)?;
+    let open = backend.await_open()?;
+    if !open {
+        log::info!("Not armed: declining");
         return modem.hang_up();
     }
 
-    // Leave the call ringing while the backend waits (up to 30 s) for a client.
-    log::info!("intercom calling, asking backend");
-    wifi::ensure_connected(wifi)?;
-    let open = backend.await_open().unwrap_or_else(|e| {
-        log::error!("backend unreachable, declining: {e:#}");
-        false
-    });
-
-    if open {
-        log::info!("opening door");
-        modem.answer()?;
-        modem.send_dtmf(OPEN_DTMF)?;
-        std::thread::sleep(Duration::from_secs(2));
-    } else {
-        log::info!("door not armed, declining");
-    }
-    modem.hang_up()
+    // HTTP can outlast the ringing call. Do not apply its authorization to a later call.
+    let current = modem.incoming_call(caller)?;
+    anyhow::ensure!(
+        modem.ended_epoch == epoch && current.as_ref() == Some(&expected),
+        "Intercom stopped ringing during authorization"
+    );
+    telemetry::status("Answering intercom");
+    modem.answer()?;
+    telemetry::status("Sending release tones");
+    log::info!("Sending door DTMF");
+    modem.send_dtmf(OPEN_DTMF, &expected, epoch)?;
+    std::thread::sleep(Duration::from_secs(2));
+    modem.hang_up()?;
+    log::info!("Release tones sent");
+    Ok(())
 }

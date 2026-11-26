@@ -1,6 +1,5 @@
 use embedded_svc::http::client::Client;
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection};
-use esp_idf_svc::io::Read;
 use std::time::Duration;
 
 #[derive(serde::Deserialize)]

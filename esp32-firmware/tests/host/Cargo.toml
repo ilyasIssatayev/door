@@ -1,0 +1,13 @@
+[package]
+name = "door-firmware-host-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+embedded-graphics = "0.8"
+
+[lib]
+path = "lib.rs"

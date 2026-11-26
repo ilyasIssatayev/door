@@ -2,3 +2,4 @@
 /build
 sdkconfig
 .embuild
+/tests/host/target
