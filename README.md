@@ -3,7 +3,7 @@
 Remote door opener built around a building intercom that calls a phone number.
 
 ```
- phone (PWA) ──POST /openDoor──▶ backend (Azure) ◀──long-poll /device/awaitOpen── ESP32 + SIM7600 ◀──call── intercom
+ phone (PWA) ──POST /openDoor──▶ backend (Azure) ◀──long-poll /device/awaitOpen── ESP32 + A7670E ◀──call── intercom
                                   arms for 15 s       (waits ≤30 s while ringing)     answers + DTMF "1*"
 ```
 
@@ -14,9 +14,13 @@ Remote door opener built around a building intercom that calls a phone number.
 - Only the configured intercom number is considered; other callers are
   rejected. Any failure fails closed.
 
+The firmware defaults to a standalone **A7670E diagnostic mode** for testing
+incoming calls, with scrolling OLED logs and USB commands. Enable
+`FIRMWARE_MODE=door` to use the backend flow above; see the firmware README.
+
 | Folder | What |
 |---|---|
-| [`esp32-firmware/`](esp32-firmware/README.md) | Rust (esp-idf): SIM7600 call handling, Wi-Fi, backend long-poll |
+| [`esp32-firmware/`](esp32-firmware/README.md) | Rust (esp-idf): A7670E call handling, OLED logs, Wi-Fi, backend long-poll |
 | [`backend/`](backend/README.md) | Rust (axum): arm/await-open API, pluggable client auth, Docker for Azure |
 | [`app/`](app/README.md) | Vue 3 PWA with pluggable auth provider |
 
