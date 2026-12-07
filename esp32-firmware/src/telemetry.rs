@@ -41,6 +41,10 @@ impl Log for ScreenLogger {
     fn log(&self, record: &Record<'_>) {
         SERIAL.log(record);
         self.flush();
+        if record.level() == log::Level::Error && record.target().starts_with("door_esp32_firmware")
+        {
+            crate::table_log::record(&format!("Error: {}", record.args()));
+        }
         // SDK/Wi-Fi internals remain available on USB without flooding the OLED.
         if self.enabled(record.metadata())
             && (record.target().starts_with("door_esp32_firmware") || record.target() == "modem")

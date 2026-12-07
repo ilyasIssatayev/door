@@ -117,9 +117,11 @@ Explicitly enable the original intercom/backend flow once test calls work:
 export FIRMWARE_MODE=door
 export WIFI_SSID=...
 export WIFI_PASS=...
+export WIFI_SSID_2=...           # optional fallback, tried when the primary fails
+export WIFI_PASS_2=...
 export BACKEND_URL=https://<your-app>.azurecontainerapps.io
 export DEVICE_TOKEN=...          # same value as the backend
-export INTERCOM_NUMBER=...       # caller-ID format, including country code
+export INTERCOM_NUMBER=...       # caller-ID format, including country code; * accepts any caller
 cargo build --release
 bash flash.sh
 ```
@@ -128,7 +130,10 @@ Configuration is compiled into the firmware. Do not commit real values or
 share a binary containing credentials. Changing these variables triggers a
 rebuild. Invalid/incomplete door configuration stops at a visible startup error.
 
-1. Unknown callers are declined.
+1. Unknown callers are declined. With `INTERCOM_NUMBER=*`, any caller that
+   shows a caller ID goes on to the backend check instead; the door still opens
+   only if the app armed it, but then any phone calling during the 15 s window
+   opens it, not just the intercom.
 2. The configured intercom call stays ringing while Wi-Fi/backend checks whether
    the app has armed the door (the backend may wait up to 30 seconds).
 3. Before answering, the modem must still report the original incoming call.

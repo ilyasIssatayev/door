@@ -6,6 +6,7 @@ mod display;
 mod gsm;
 mod modem_uart;
 mod render;
+mod table_log;
 mod telemetry;
 mod wifi;
 mod worker;
@@ -67,16 +68,23 @@ fn run() -> anyhow::Result<()> {
         &uart_config,
     )?;
     let mut modem = gsm::Modem::new(uart);
-    let mut wifi = if config.mode == Mode::Door {
+    // Door mode needs Wi-Fi; diagnostic mode joins it when configured, to test it and log rows.
+    let mut wifi = if config.mode == Mode::Door || !config.wifi[0].ssid.is_empty() {
         telemetry::status("Connecting Wi-Fi");
         log::info!("Connecting Wi-Fi");
-        Some(wifi::connect(
+        match wifi::connect(
             peripherals.modem,
             EspSystemEventLoop::take()?,
             EspDefaultNvsPartition::take()?,
-            config.ssid,
-            config.password,
-        )?)
+            &config.wifi,
+        ) {
+            Ok(wifi) => Some(wifi),
+            Err(e) if config.mode != Mode::Door => {
+                log::warn!("Wi-Fi unavailable: {e:#}");
+                None
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         None
     };
@@ -87,6 +95,13 @@ fn run() -> anyhow::Result<()> {
     } else {
         None
     };
+    // Table rows need Wi-Fi, so only door mode sends them.
+    if wifi.is_some() && !config.table_link.is_empty() {
+        match table_log::start(config.table_link) {
+            Ok(()) => log::info!("Logging to table {}", table_log::TABLE),
+            Err(e) => log::warn!("Table log off: {e:#}"),
+        }
+    }
     let backend = backend::Backend::new(config.backend_url, config.device_token);
     let mut initialized = false;
     let mut ringing_since = None;
@@ -168,6 +183,18 @@ fn run() -> anyhow::Result<()> {
             }
         };
         match event {
+            Some(gsm::Event::Ring | gsm::Event::Caller(_)) if !active && config.mode == Mode::Open => {
+                // Answer every incoming call, with or without caller ID.
+                if let Err(e) = open_for_anyone(&mut modem) {
+                    telemetry::status("Call error");
+                    log::error!("Call failed: {e:#}");
+                    if modem.hang_up().is_err() {
+                        initialized = false;
+                    }
+                }
+                ringing_since = None;
+                listening(config.mode, &modem.network_status);
+            }
             Some(gsm::Event::Ring) if !active => {
                 if ringing_since.is_none() {
                     ringing_since = Some(Instant::now());
@@ -232,10 +259,10 @@ fn run() -> anyhow::Result<()> {
 }
 
 fn listening(mode: Mode, network_status: &str) {
-    let prefix = if mode == Mode::Diagnostic {
-        "DIAG"
-    } else {
-        "DOOR"
+    let prefix = match mode {
+        Mode::Diagnostic => "DIAG",
+        Mode::Door => "DOOR",
+        Mode::Open => "OPEN",
     };
     telemetry::status(&format!("{prefix} {network_status}"));
 }
@@ -247,7 +274,7 @@ fn handle_door_call(
     config: &Config,
     caller: &str,
 ) -> anyhow::Result<()> {
-    if !gsm::same_number(caller, config.intercom_number) {
+    if !config.accepts_caller(caller) {
         log::warn!("Unknown caller: declining");
         return modem.hang_up();
     }
@@ -257,7 +284,7 @@ fn handle_door_call(
     let epoch = modem.ended_epoch;
     telemetry::status("Waiting for app");
     log::info!("Intercom: checking arm");
-    wifi::ensure_connected(wifi)?;
+    wifi::ensure_connected(wifi, &config.wifi)?;
     let open = backend.await_open()?;
     if !open {
         log::info!("Not armed: declining");
@@ -270,13 +297,33 @@ fn handle_door_call(
         modem.ended_epoch == epoch && current.as_ref() == Some(&expected),
         "Intercom stopped ringing during authorization"
     );
+    release(modem, &expected, epoch)
+}
+
+/// Open mode: answer any ringing voice call and send the release tones.
+/// No caller or backend check. A ring for a call already handled finds nothing.
+fn open_for_anyone(modem: &mut Modem) -> anyhow::Result<()> {
+    let Some(expected) = modem
+        .calls()?
+        .into_iter()
+        .find(|c| c.incoming && c.voice && c.state == 4)
+    else {
+        return Ok(());
+    };
+    let epoch = modem.ended_epoch;
+    log::info!("Open mode: releasing");
+    release(modem, &expected, epoch)
+}
+
+fn release(modem: &mut Modem, expected: &gsm::Call, epoch: u64) -> anyhow::Result<()> {
     telemetry::status("Answering intercom");
     modem.answer()?;
     telemetry::status("Sending release tones");
     log::info!("Sending door DTMF");
-    modem.send_dtmf(OPEN_DTMF, &expected, epoch)?;
+    modem.send_dtmf(OPEN_DTMF, expected, epoch)?;
     std::thread::sleep(Duration::from_secs(2));
     modem.hang_up()?;
     log::info!("Release tones sent");
+    table_log::record("Door opened");
     Ok(())
 }

@@ -3,3 +3,4 @@
 sdkconfig
 .embuild
 /tests/host/target
+.env
