@@ -3,6 +3,8 @@
 pub mod dashboard;
 #[path = "../../src/gsm.rs"]
 pub mod gsm;
+#[path = "../../src/log_buffer.rs"]
+pub mod log_buffer;
 #[cfg(test)]
 #[path = "../../src/modem_uart.rs"]
 mod modem_uart;

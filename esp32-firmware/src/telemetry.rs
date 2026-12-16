@@ -11,6 +11,8 @@ static SERIAL: EspIdfLogger = EspIdfLogger::new(());
 
 pub fn initialize() -> anyhow::Result<()> {
     SCREEN.get_or_init(|| Mutex::new(Screen::default()));
+    // Boot logs are the most useful when debugging a restart, so queue from the start.
+    crate::heartbeat::capture_logs();
     log::set_logger(&LOGGER).map_err(|e| anyhow::anyhow!("logger: {e}"))?;
     log::set_max_level(log::LevelFilter::Info);
     Ok(())
@@ -45,10 +47,17 @@ impl Log for ScreenLogger {
         {
             crate::table_log::record(&format!("Error: {}", record.args()));
         }
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let ours = record.target().starts_with("door_esp32_firmware")
+            || matches!(record.target(), "modem" | "table_log");
+        // The backend gets our logs plus warnings and errors from SDK crates.
+        if ours || record.level() <= log::Level::Warn {
+            crate::heartbeat::record(record.level(), record.target(), &record.args().to_string());
+        }
         // SDK/Wi-Fi internals remain available on USB without flooding the OLED.
-        if self.enabled(record.metadata())
-            && (record.target().starts_with("door_esp32_firmware") || record.target() == "modem")
-        {
+        if record.target().starts_with("door_esp32_firmware") || record.target() == "modem" {
             if let Some(screen) = SCREEN.get() {
                 if let Ok(mut screen) = screen.lock() {
                     let level = match record.level() {
