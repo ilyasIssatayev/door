@@ -148,6 +148,24 @@ rebuild. Invalid/incomplete door configuration stops at a visible startup error.
    task names appear in crash reports. USB log output is flushed immediately. ESP-IDF 5.3.4 includes the console
    handle reference-counting fix required by the current Rust runtime.
 
+## Heartbeat and remote logs
+
+Whenever Wi-Fi, `BACKEND_URL` and `DEVICE_TOKEN` are set (in any mode), a
+worker posts `POST /device/heartbeat` every 10 s with uptime, a random per-boot
+id, reset reason (brownout and watchdog resets point at power or hangs), free
+and lowest free heap, Wi-Fi RSSI, the OLED status line, and queued log lines.
+The backend's dashboard (`/monitor` in the app) shows them.
+
+- Logged lines from this firmware, modem AT traffic and SDK warnings are queued
+  from boot in a 300-line buffer (`src/log_buffer.rs`). Lines stay queued until
+  the backend acknowledges them, so lines logged while offline arrive later;
+  when the buffer is full the oldest are dropped and counted.
+- Every run of 7+ digits is masked to its last two digits before queueing, so
+  caller IDs never leave the device in full. USB/OLED logs still show them.
+- Heartbeats pause while a call is handled and wait for SNTP before using TLS.
+  A failure is logged once, not every 10 s. While idle, the main loop checks
+  Wi-Fi every 30 s and reconnects, so heartbeats recover after a drop.
+
 Phone-number comparison ignores `+`, spaces and dashes, but does not infer a
 country code. Calls without caller ID are declined after 20 seconds. The actual
 intercom ringing time may be shorter than the backend's wait.
@@ -161,6 +179,8 @@ intercom ringing time may be shorter than the backend's wait.
   and bounded log rows. `src/telemetry.rs` mirrors application logs to the OLED.
 - `src/console.rs`: bounded USB serial command input.
 - `src/config.rs`, `src/wifi.rs`, `src/backend.rs`: configuration and backend access.
+- `src/heartbeat.rs`, `src/log_buffer.rs`: 10 s heartbeat worker and the
+  bounded, masked queue of log lines it uploads.
 
 Run hardware-independent driver and rendering tests **from the repository root**:
 
@@ -170,7 +190,7 @@ cargo +stable test --manifest-path esp32-firmware/tests/host/Cargo.toml
 
 These exercise interleaved call events, partial/oversized UART lines, modem
 errors, caller matching, stale-call tone prevention, registration parsing,
-scrolling and pixel bounds. Hardware checks still required: OLED controller/
+scrolling and pixel bounds, and log queueing, acknowledgement and number masking. Hardware checks still required: OLED controller/
 address, power stability, SIM detection, caller ID, VoLTE, and the intercom's
 acceptance/timing of `AT+VTS="1"` / `AT+VTS="*"`.
 

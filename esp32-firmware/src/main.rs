@@ -4,6 +4,8 @@ mod console;
 mod dashboard;
 mod display;
 mod gsm;
+mod heartbeat;
+mod log_buffer;
 mod modem_uart;
 mod render;
 mod table_log;
@@ -27,7 +29,13 @@ const OPEN_DTMF: &str = "1*";
 fn main() {
     esp_idf_svc::sys::link_patches();
     telemetry::initialize().expect("initialize logger");
-    log::info!("Door firmware started");
+    log::info!("Door firmware {} started", env!("CARGO_PKG_VERSION"));
+    match heartbeat::reset_reason() {
+        reason @ ("power-on" | "software restart" | "external reset") => {
+            log::info!("Reset reason: {reason}")
+        }
+        reason => log::warn!("Reset reason: {reason}"),
+    }
     if let Err(e) = run() {
         telemetry::status("Startup error");
         log::error!("Startup failed: {e:#}");
@@ -100,6 +108,12 @@ fn run() -> anyhow::Result<()> {
         match table_log::start(config.table_link) {
             Ok(()) => log::info!("Logging to table {}", table_log::TABLE),
             Err(e) => log::warn!("Table log off: {e:#}"),
+        }
+    }
+    if wifi.is_some() && !config.backend_url.is_empty() && !config.device_token.is_empty() {
+        match heartbeat::start(config.backend_url, config.device_token, config.mode) {
+            Ok(()) => log::info!("Heartbeat every 10 s"),
+            Err(e) => log::warn!("Heartbeat off: {e:#}"),
         }
     }
     let backend = backend::Backend::new(config.backend_url, config.device_token);
@@ -184,6 +198,7 @@ fn run() -> anyhow::Result<()> {
         };
         match event {
             Some(gsm::Event::Ring | gsm::Event::Caller(_)) if !active && config.mode == Mode::Open => {
+                let _busy = heartbeat::Busy::start();
                 // Answer every incoming call, with or without caller ID.
                 if let Err(e) = open_for_anyone(&mut modem) {
                     telemetry::status("Call error");
@@ -205,6 +220,7 @@ fn run() -> anyhow::Result<()> {
             Some(gsm::Event::Caller(caller)) if !active => {
                 log::info!("From {caller}");
                 if config.mode == Mode::Door {
+                    let _busy = heartbeat::Busy::start();
                     if let Err(e) = handle_door_call(
                         &mut modem,
                         &backend,
@@ -251,6 +267,12 @@ fn run() -> anyhow::Result<()> {
             if let Err(e) = modem.diagnostics() {
                 log::error!("{e:#}");
                 initialized = false;
+            }
+            // Nothing else reconnects Wi-Fi between calls, and heartbeats need it.
+            if let Some(wifi) = wifi.as_mut() {
+                if let Err(e) = wifi::ensure_connected(wifi, &config.wifi) {
+                    log::warn!("Wi-Fi: {e:#}");
+                }
             }
             last_status = Instant::now();
             listening(config.mode, &modem.network_status);
