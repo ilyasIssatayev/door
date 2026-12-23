@@ -21,7 +21,12 @@ impl Backend {
     }
 
     /// Blocks up to ~30 s while the backend waits for a client to arm the door.
+    ///
+    /// Always goes first for the shared HTTPS slot, waiting for it if a
+    /// background request is using it, so background requests never make a
+    /// door check wait out their own timeout.
     pub fn await_open(&self) -> anyhow::Result<bool> {
+        let _slot = crate::net::lock();
         let conn = EspHttpConnection::new(&Configuration {
             timeout: Some(Duration::from_secs(40)),
             crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
