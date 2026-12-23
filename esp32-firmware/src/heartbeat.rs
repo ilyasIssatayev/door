@@ -2,27 +2,27 @@
 //! log lines written since the last successful heartbeat.
 //!
 //! Runs in its own worker so a slow or unreachable backend never delays a call.
-//! Heartbeats pause while a call is being handled, to keep heap and the network
-//! free for the door's own request.
+//! Heartbeats pause while a call is being handled, and otherwise only send
+//! when the shared HTTPS slot (`net`) is free, so a door check always wins.
 
 use crate::config::Mode;
 use crate::log_buffer::LogBuffer;
+use crate::net;
 use embedded_svc::{http::client::Client, io::Write};
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection};
 use esp_idf_svc::sys;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const INTERVAL: Duration = Duration::from_secs(10);
-/// Sooner than the interval while a backlog of logs is draining.
-const BACKLOG_INTERVAL: Duration = Duration::from_secs(1);
+/// Sooner than the interval while a backlog of logs is draining, but still
+/// slow enough that it rarely contends with a door check.
+const BACKLOG_INTERVAL: Duration = Duration::from_secs(2);
 const LINES_PER_HEARTBEAT: usize = 40;
 /// Before this (2025-01-01) SNTP has not synced and TLS certificate checks fail.
 const CLOCK_VALID_AFTER: u64 = 1_735_689_600;
 
 static BUFFER: OnceLock<Mutex<LogBuffer>> = OnceLock::new();
-static BUSY: AtomicBool = AtomicBool::new(false);
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,22 +52,6 @@ pub fn record(level: log::Level, target: &str, msg: &str) {
     }
 }
 
-/// Pauses heartbeats until dropped. Hold it while a call is being handled.
-pub struct Busy;
-
-impl Busy {
-    pub fn start() -> Self {
-        BUSY.store(true, Ordering::Relaxed);
-        Busy
-    }
-}
-
-impl Drop for Busy {
-    fn drop(&mut self) {
-        BUSY.store(false, Ordering::Relaxed);
-    }
-}
-
 pub fn start(backend_url: &str, device_token: &str, mode: Mode) -> anyhow::Result<()> {
     let url = format!("{}/device/heartbeat", backend_url.trim_end_matches('/'));
     let auth = format!("Bearer {device_token}");
@@ -90,7 +74,7 @@ pub fn start(backend_url: &str, device_token: &str, mode: Mode) -> anyhow::Resul
             } else {
                 INTERVAL
             });
-            if BUSY.load(Ordering::Relaxed) {
+            if net::is_busy() {
                 continue;
             }
             if !clock_synced() {
@@ -100,6 +84,10 @@ pub fn start(backend_url: &str, device_token: &str, mode: Mode) -> anyhow::Resul
                 }
                 continue;
             }
+            let Some(_slot) = net::try_lock() else {
+                // A door check is using the shared HTTPS slot; try again next tick.
+                continue;
+            };
             match send(&url, &auth, &boot_id, mode) {
                 Ok(()) if failing => {
                     failing = false;
@@ -150,7 +138,8 @@ fn send(url: &str, auth: &str, boot_id: &str, mode: &str) -> anyhow::Result<()> 
     let length = body.len().to_string();
 
     let conn = EspHttpConnection::new(&Configuration {
-        timeout: Some(Duration::from_secs(15)),
+        // Short: a background request, so a waiting door check never waits long.
+        timeout: Some(Duration::from_secs(5)),
         crt_bundle_attach: Some(sys::esp_crt_bundle_attach),
         ..Default::default()
     })?;
