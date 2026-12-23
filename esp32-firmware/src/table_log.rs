@@ -3,7 +3,12 @@
 //! TABLE_LINK is a SAS URL for the storage account's table endpoint. Rows are
 //! queued and sent by a worker, so a slow or failed upload never delays the door.
 //! Only fixed event text and error messages are sent, never caller numbers.
+//!
+//! Sends wait for the shared HTTPS slot (`net`) to be free, like the
+//! heartbeat, so a door check always wins; rows stay queued rather than
+//! being dropped while they wait.
 
+use crate::net;
 use embedded_svc::{http::client::Client, io::Write};
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -40,9 +45,9 @@ pub fn start(link: &str) -> anyhow::Result<()> {
     crate::worker::spawn(c"table_log", 12 * 1024, move || {
         for row in rx {
             wait_for_clock();
-            let sent = send(&url, &row).or_else(|_| {
+            let sent = send_with_slot(&url, &row).or_else(|_| {
                 std::thread::sleep(Duration::from_secs(5));
-                send(&url, &row)
+                send_with_slot(&url, &row)
             });
             if let Err(e) = sent {
                 // Warn, not error: errors are forwarded here and would loop.
@@ -77,6 +82,18 @@ fn wait_for_clock() {
     }
 }
 
+/// Waits for the shared HTTPS slot, checking `Busy` first, then sends.
+fn send_with_slot(url: &str, row: &Row) -> anyhow::Result<()> {
+    loop {
+        if !net::is_busy() {
+            if let Some(_slot) = net::try_lock() {
+                return send(url, row);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 fn send(url: &str, row: &Row) -> anyhow::Result<()> {
     let mut entity = serde_json::json!({
         "PartitionKey": PARTITION,
@@ -92,7 +109,8 @@ fn send(url: &str, row: &Row) -> anyhow::Result<()> {
     let length = body.len().to_string();
 
     let conn = EspHttpConnection::new(&Configuration {
-        timeout: Some(Duration::from_secs(15)),
+        // Short: a background request, so a waiting door check never waits long.
+        timeout: Some(Duration::from_secs(5)),
         crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
         ..Default::default()
     })?;
