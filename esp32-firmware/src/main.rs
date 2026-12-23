@@ -7,6 +7,7 @@ mod gsm;
 mod heartbeat;
 mod log_buffer;
 mod modem_uart;
+mod net;
 mod render;
 mod table_log;
 mod telemetry;
@@ -198,7 +199,7 @@ fn run() -> anyhow::Result<()> {
         };
         match event {
             Some(gsm::Event::Ring | gsm::Event::Caller(_)) if !active && config.mode == Mode::Open => {
-                let _busy = heartbeat::Busy::start();
+                let _busy = net::Busy::start();
                 // Answer every incoming call, with or without caller ID.
                 if let Err(e) = open_for_anyone(&mut modem) {
                     telemetry::status("Call error");
@@ -220,7 +221,7 @@ fn run() -> anyhow::Result<()> {
             Some(gsm::Event::Caller(caller)) if !active => {
                 log::info!("From {caller}");
                 if config.mode == Mode::Door {
-                    let _busy = heartbeat::Busy::start();
+                    let _busy = net::Busy::start();
                     if let Err(e) = handle_door_call(
                         &mut modem,
                         &backend,
