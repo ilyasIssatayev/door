@@ -7,3 +7,7 @@ CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 CONFIG_FREERTOS_HZ=1000
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+# Release TLS buffers after each handshake instead of keeping them for the
+# life of the connection, so overlapping HTTPS requests use less RAM.
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y
